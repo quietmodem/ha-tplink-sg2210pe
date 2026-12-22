@@ -18,3 +18,19 @@ class SG2210PEConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_PASSWORD, default=""): str,
         })
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+
+    async def async_step_reconfigure(self, user_input=None):
+        entry = self._get_reconfigure_entry()
+        if user_input is not None:
+            if not user_input.get(CONF_PASSWORD):
+                user_input[CONF_PASSWORD] = entry.data.get(CONF_PASSWORD, "")
+            return self.async_update_reload_and_abort(
+                entry, data_updates=user_input
+            )
+
+        schema = vol.Schema({
+            vol.Required(CONF_HOST, default=entry.data.get(CONF_HOST, "192.168.111.6")): str,
+            vol.Required(CONF_USERNAME, default=entry.data.get(CONF_USERNAME, "admin")): str,
+            vol.Optional(CONF_PASSWORD, default=""): str,
+        })
+        return self.async_show_form(step_id="reconfigure", data_schema=schema)

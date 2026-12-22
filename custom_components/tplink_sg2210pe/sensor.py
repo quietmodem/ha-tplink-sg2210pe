@@ -51,17 +51,17 @@ def get_port_device_info(host: str, port_id: int, is_poe: bool, parent_device_id
         suffix = " (数据口)"
         model = "RJ45 Port"
 
-    info = DeviceInfo(
+    info_kwargs = dict(
         identifiers={(DOMAIN, f"{host}_port_{port_id}")},
         name=f"TL-SG2210PE 端口 {port_id}{suffix}",
         manufacturer="TP-Link",
         model=model,
     )
     if parent_device_id and _SUPPORTS_VIA_DEVICE_ID:
-        info["via_device_id"] = parent_device_id
-    else:
-        info["via_device"] = (DOMAIN, host)
-    return info
+        info_kwargs["via_device_id"] = parent_device_id
+    elif not _SUPPORTS_VIA_DEVICE_ID:
+        info_kwargs["via_device"] = (DOMAIN, host)
+    return DeviceInfo(**info_kwargs)
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
@@ -152,6 +152,8 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
         if self.session and not self.session.closed:
             await self.session.close()
         self.session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+        self.token = ""
+        self.cookie_session = ""
 
         payload = {
             "username": self.username,
@@ -178,11 +180,11 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
         except Exception:
             pass
 
-        try:
-            await self._safe_request("GET", "", "")
-            await self._safe_request("GET", "MainRpm.htm", "Menu.htm")
-        except Exception:
-            pass
+        for uri, referer in (("", ""), ("MainRpm.htm", "Menu.htm")):
+            try:
+                await self._safe_request("GET", uri, referer)
+            except Exception:
+                pass
 
     async def _async_update_data(self):
         if self.pause_polling:
@@ -190,15 +192,28 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
             
         async with self.api_lock:
             try:
-                main_html = await self._safe_request("GET", "MainRpm.htm", "Menu.htm")
-                if "logon.cgi" in main_html or not self.token:
+                try:
+                    main_html = await self._safe_request("GET", "MainRpm.htm", "Menu.htm")
+                except Exception:
+                    main_html = ""
+                if "port_info" not in main_html or not self.token:
                     await self._login()
                     main_html = await self._safe_request("GET", "MainRpm.htm", "Menu.htm")
                 poe_html = await self._safe_request("GET", "PoeConfigRpm.htm", "MainRpm.htm")
                 sys_html = await self._safe_request("GET", "SystemInfoRpm.htm", "Menu.htm")
-                
+                if "port_info" not in main_html or "portConfig" not in poe_html:
+                    _LOGGER.warning(
+                        "tplink_sg2210pe: unexpected page content "
+                        "(main=%d bytes, poe=%d bytes, token=%s); "
+                        "check host/username/password and that no Web "
+                        "session is holding the switch",
+                        len(main_html), len(poe_html),
+                        "set" if self.token else "missing",
+                    )
+                    return self.data
                 return self._parse_html(main_html, poe_html, sys_html)
-            except Exception:
+            except Exception as err:
+                _LOGGER.warning("tplink_sg2210pe: update failed: %s", err)
                 return self.data
 
     async def async_set_net_port(self, port_id, enable):
