@@ -84,6 +84,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         SG2210PESensor(coordinator, "remain_poe_power", "PoE 剩余功耗", UnitOfPower.WATT, SensorDeviceClass.POWER),
         SG2210PESensor(coordinator, "total_poe_power", "PoE 总预算", UnitOfPower.WATT, SensorDeviceClass.POWER),
         SG2210PESensor(coordinator, "uptime", "运行时间", None, None),
+        SG2210PESensor(coordinator, "cloud_status_str", "云状态", None, None),
     ]
 
     for port_id in range(1, max_p + 1):
@@ -94,6 +95,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(SG2210PEPortSensor(coordinator, port_id, "PoE 电流", "current", UnitOfElectricCurrent.MILLIAMPERE, SensorDeviceClass.CURRENT))
             entities.append(SG2210PEPortSensor(coordinator, port_id, "PoE PD Class", "pdclass", None, None))
             
+        entities.append(SG2210PEPortSensor(coordinator, port_id, "环路状态", "loop_status_str", None, None))
         entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 协商速率", "link_speed", UnitOfDataRate.MEGABITS_PER_SECOND, None))
         entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 协商状态", "link_status_str", None, None))
         entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 发送速率", "tx_rate", UnitOfDataRate.MEGABITS_PER_SECOND, SensorDeviceClass.DATA_RATE))
@@ -114,7 +116,9 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
         self.parent_device_id = None
         self.api_lock = asyncio.Lock()
         self.data = {"ports": {}, "max_ports": 10, "poe_ports": 8, "hw_ver": "Unknown", "fw_ver": "Unknown", 
-                     "total_poe_power": 120.0, "used_poe_power": 0.0, "remain_poe_power": 120.0, "uptime": "未知"}
+                     "total_poe_power": 120.0, "used_poe_power": 0.0, "remain_poe_power": 120.0, "uptime": "未知",
+                     "cloud_status_str": "未知", "mac": "", "ip": "", "gateway": "", "dns": "",
+                     "dhcp_enable": None, "dns_enable": None}
 
     def _extract_token(self, text):
         m = re.search(r"(?:token|g_tid)\s*[:=]\s*['\"]?(\d+)['\"]?", text, re.IGNORECASE)
@@ -342,6 +346,31 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
                 hours = int(h_match.group(1)) if h_match else 0
                 result["uptime"] = f"{days}天 {hours}小时" if days > 0 else f"{hours}小时"
 
+            for key, field in (("mac", "macStr"), ("ip", "ipStr"),
+                               ("gateway", "gatewayStr"), ("dns", "dnsStr")):
+                m = re.search(field + r':\s*\["(.*?)"]', main_html)
+                if m: result[key] = m.group(1)
+            for key, field in (("dhcp_enable", "dhcpEnable"), ("dns_enable", "dnsEnable")):
+                m = re.search(field + r"\s*:\s*(\d+)", main_html)
+                if m: result[key] = int(m.group(1))
+
+            # MainRpm.js loadSysInfo(): connected only when both are 1
+            cloud_m = re.search(r"cloud_status\s*=\s*(\d+)", main_html)
+            nms_m = re.search(r"nms_status\s*=\s*(\d+)", main_html)
+            if cloud_m and nms_m:
+                result["cloud_status_str"] = (
+                    "已连接" if cloud_m.group(1) == "1" and nms_m.group(1) == "1" else "未连接"
+                )
+
+            loop_ports, loop_enable = [], 0
+            loop_match = re.search(r"loopPortConf\s*=\s*\{([^}]+)\}", main_html, re.DOTALL)
+            if loop_match:
+                l_content = loop_match.group(1)
+                en_m = re.search(r"loopbackEnable\s*:\s*(\d+)", l_content)
+                if en_m: loop_enable = int(en_m.group(1))
+                lp_m = re.search(r"ports\s*:\s*\[(.*?)\]", l_content, re.DOTALL)
+                if lp_m: loop_ports = [int(x.strip()) for x in lp_m.group(1).split(",") if x.strip()]
+
             sys_match = re.search(r"globalConfig\s*=\s*\{([^}]+)\}", poe_html, re.DOTALL)
             if sys_match:
                 sys_data = sys_match.group(1)
@@ -395,6 +424,12 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
                     "tx_rate": tx_rates[idx] if idx < len(tx_rates) else 0.0,
                     "link_speed": LINK_SPEED_MBPS.get(spd_acts[idx], 0) if idx < len(spd_acts) else 0,
                     "link_status_str": LINK_STATUS_STR.get(spd_acts[idx], "未知") if idx < len(spd_acts) else "未知",
+                    "loop_status_str": (
+                        "未启用" if not loop_enable
+                        else "阻塞" if idx < len(loop_ports) and loop_ports[idx]
+                        else "未连接" if idx >= len(spd_acts) or not spd_acts[idx]
+                        else "正常"
+                    ),
                 }
                 if i <= result["poe_ports"]:
                     pstate_val = (p_states[idx] + 1) if idx < len(p_states) else 2
@@ -425,17 +460,39 @@ class SG2210PESensor(CoordinatorEntity, SensorEntity):
         if key == "uptime":
             self._attr_icon = "mdi:clock-outline"
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        if key == "cloud_status_str":
+            self._attr_icon = "mdi:cloud-outline"
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_unique_id = f"{coordinator.host}_sg2210pe_{key}"
 
     @property
     def device_info(self):
-        return DeviceInfo(
+        info_kwargs = dict(
             identifiers={(DOMAIN, self.coordinator.host)},
             name="TL-SG2210PE 主控交换机",
             manufacturer="TP-Link",
             model=self.coordinator.data.get("hw_ver", "TL-SG2210PE"),
-            sw_version=self.coordinator.data.get("fw_ver", "Unknown")
+            sw_version=self.coordinator.data.get("fw_ver", "Unknown"),
+            configuration_url=f"http://{self.coordinator.host}",
         )
+        mac = self.coordinator.data.get("mac")
+        if mac:
+            info_kwargs["connections"] = {(dr.CONNECTION_NETWORK_MAC, mac.lower())}
+        return DeviceInfo(**info_kwargs)
+
+    @property
+    def extra_state_attributes(self):
+        if self._key != "cloud_status_str":
+            return None
+        data = self.coordinator.data
+        return {
+            "mac": data.get("mac") or None,
+            "ip": data.get("ip") or None,
+            "gateway": data.get("gateway") or None,
+            "dns": data.get("dns") or None,
+            "dhcp_enable": data.get("dhcp_enable"),
+            "dns_enable": data.get("dns_enable"),
+        }
 
     @property
     def native_value(self):
@@ -457,6 +514,8 @@ class SG2210PEPortSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"{coordinator.host}_sg2210pe_port_{port_id}_{key}"
         
         is_sfp = (self.port_id == 10)
+        if key == "loop_status_str":
+            self._attr_icon = "mdi:lan-disconnect"
         if key in ["tx_rate", "rx_rate", "link_speed", "link_status_str"]:
             self._attr_icon = "mdi:lan" if not is_sfp else "mdi:expansion-port"
 
