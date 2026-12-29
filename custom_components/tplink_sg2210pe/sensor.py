@@ -21,6 +21,15 @@ POE_STATUS_MAP = {
     9: "温度过高", 10: "下一端口拒载", 11: "优先级拒载", 12: "无法识别"
 }
 
+# port_info.spd_act encoding, verified against MainRpm.js
+# getPortCurStatusStr(): 0=断开 1=自动 2=10M半双工 3=10M全双工
+# 4=100M半双工 5=100M全双工 6=1000M全双工
+LINK_SPEED_MBPS = {0: 0, 2: 10, 3: 10, 4: 100, 5: 100, 6: 1000}
+LINK_STATUS_STR = {
+    0: "断开", 2: "10M半双工", 3: "10M全双工",
+    4: "100M半双工", 5: "100M全双工", 6: "1000M全双工",
+}
+
 def tp_encrypt(password: str) -> str:
     b = "RDpbLfCPsJZ7fiv"
     a = "yLwVl0zKqws7LgKPRQ84Mdt708T1qQ3Ha7xv3H7NyU84p21BriUWBU43odz3iP4rBL3cD02KZciXTysVXiV8ngg6vL48rPJyAUw0HurW20xqxv9aYb4M9wK1Ae0wlro510qXeU07kV57fQMc8L6aLgMLwygtc0F10a0Dg70TOoouyFhdysuRMO51yY5ZlOZZLEal1h0t9YQW0Ko7oBwmCAHoic4HYbUyVeU3sfQ1xtXcPcf1aT303wAQhv66qzW"
@@ -85,6 +94,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(SG2210PEPortSensor(coordinator, port_id, "PoE 电流", "current", UnitOfElectricCurrent.MILLIAMPERE, SensorDeviceClass.CURRENT))
             entities.append(SG2210PEPortSensor(coordinator, port_id, "PoE PD Class", "pdclass", None, None))
             
+        entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 协商速率", "link_speed", UnitOfDataRate.MEGABITS_PER_SECOND, None))
+        entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 协商状态", "link_status_str", None, None))
         entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 发送速率", "tx_rate", UnitOfDataRate.MEGABITS_PER_SECOND, SensorDeviceClass.DATA_RATE))
         entities.append(SG2210PEPortSensor(coordinator, port_id, "网口 接收速率", "rx_rate", UnitOfDataRate.MEGABITS_PER_SECOND, SensorDeviceClass.DATA_RATE))
 
@@ -341,7 +352,7 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
                 if con: result["used_poe_power"] = float(con.group(1)) / 10.0
                 if rem: result["remain_poe_power"] = float(rem.group(1)) / 10.0
 
-            net_states, rx_rates, tx_rates = [], [], []
+            net_states, rx_rates, tx_rates, spd_acts = [], [], [], []
             info_match = re.search(r"port_info\s*=\s*\{([^}]+)\}", main_html, re.DOTALL)
             if info_match:
                 i_content = info_match.group(1)
@@ -351,6 +362,8 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
                 if st_m: net_states = [int(x.strip()) for x in st_m.group(1).split(",") if x.strip()]
                 if rx_m: rx_rates = [float(x.strip())/1000.0 for x in rx_m.group(1).split(",") if x.strip()]
                 if tx_m: tx_rates = [float(x.strip())/1000.0 for x in tx_m.group(1).split(",") if x.strip()]
+                spd_m = re.search(r"spd_act\s*:\s*\[(.*?)\]", i_content, re.DOTALL)
+                if spd_m: spd_acts = [int(x.strip()) for x in spd_m.group(1).split(",") if x.strip()]
 
             p_states, p_prios, p_limits, p_powers, p_currs, p_volts, p_class, p_status = [], [], [], [], [], [], [], []
             port_match = re.search(r"portConfig\s*=\s*\{([^}]+)\}", poe_html, re.DOTALL)
@@ -380,6 +393,8 @@ class SG2210PEDataCoordinator(DataUpdateCoordinator):
                     "network_enabled": net_states[idx] == 1 if idx < len(net_states) else True,
                     "rx_rate": rx_rates[idx] if idx < len(rx_rates) else 0.0,
                     "tx_rate": tx_rates[idx] if idx < len(tx_rates) else 0.0,
+                    "link_speed": LINK_SPEED_MBPS.get(spd_acts[idx], 0) if idx < len(spd_acts) else 0,
+                    "link_status_str": LINK_STATUS_STR.get(spd_acts[idx], "未知") if idx < len(spd_acts) else "未知",
                 }
                 if i <= result["poe_ports"]:
                     pstate_val = (p_states[idx] + 1) if idx < len(p_states) else 2
@@ -442,7 +457,7 @@ class SG2210PEPortSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"{coordinator.host}_sg2210pe_port_{port_id}_{key}"
         
         is_sfp = (self.port_id == 10)
-        if key in ["tx_rate", "rx_rate"]:
+        if key in ["tx_rate", "rx_rate", "link_speed", "link_status_str"]:
             self._attr_icon = "mdi:lan" if not is_sfp else "mdi:expansion-port"
 
     @property
